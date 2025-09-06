@@ -1,0 +1,176 @@
+const { EmbedBuilder } = require('discord.js');
+const fs = require('fs');
+
+// Function to read config file
+function readConfig() {
+    try {
+        const configPath = './config.json';
+        if (fs.existsSync(configPath)) {
+            const configData = fs.readFileSync(configPath, 'utf8');
+            return JSON.parse(configData);
+        }
+        return { guilds: {} };
+    } catch (error) {
+        console.error('[CONFIG] Error reading config:', error);
+        return { guilds: {} };
+    }
+}
+
+// Function to read temp channels data
+function readTempChannels() {
+    try {
+        const tempChannelsPath = './tempChannels.json';
+        if (fs.existsSync(tempChannelsPath)) {
+            const data = fs.readFileSync(tempChannelsPath, 'utf8');
+            return JSON.parse(data);
+        }
+        return {};
+    } catch (error) {
+        console.error('Error reading temp channels:', error);
+        return {};
+    }
+}
+
+// Function to save config
+function saveConfig(config) {
+    try {
+        fs.writeFileSync('./config.json', JSON.stringify(config, null, 4));
+        return true;
+    } catch (error) {
+        console.error('[CONFIG] Error saving config:', error);
+        return false;
+    }
+}
+
+// Function to save temp channels data
+function saveTempChannels(tempChannelsData) {
+    try {
+        fs.writeFileSync('./tempChannels.json', JSON.stringify(tempChannelsData, null, 4));
+        return true;
+    } catch (error) {
+        console.error('Error saving temp channels:', error);
+        return false;
+    }
+}
+
+module.exports = {
+    data: {
+        name: 'blacklist',
+        aliases: ['bl']
+    },
+    async execute(message, args, client) {
+        const guildId = message.guild.id;
+        const userId = message.author.id;
+        const targetUser = message.mentions.members.first() || message.guild.members.cache.get(args[0]);
+
+        if (!targetUser) {
+            const embed = new EmbedBuilder()
+                .setColor('#ff0000')
+                .setDescription('➜ Please mention a user or provide their ID to blacklist.')
+                .setTimestamp();
+            return message.reply({ embeds: [embed] });
+        }
+
+        if (targetUser.id === userId) {
+            const embed = new EmbedBuilder()
+                .setColor('#ff0000')
+                .setDescription('➜ You cannot blacklist yourself.')
+                .setTimestamp();
+            return message.reply({ embeds: [embed] });
+        }
+
+        const config = readConfig();
+        
+        // Initialize guild config if it doesn't exist
+        if (!config.guilds[guildId]) {
+            config.guilds[guildId] = {};
+        }
+        
+        // Initialize blacklist if it doesn't exist
+        if (!config.guilds[guildId].blacklist) {
+            config.guilds[guildId].blacklist = [];
+        }
+
+        // Check if user is already blacklisted
+        if (config.guilds[guildId].blacklist.includes(targetUser.id)) {
+            const embed = new EmbedBuilder()
+                .setColor('#ff0000')
+                .setDescription(`➜ <@${targetUser.id}> is already blacklisted.`)
+                .setTimestamp();
+            return message.reply({ embeds: [embed] });
+        }
+
+        try {
+            // Add to blacklist
+            config.guilds[guildId].blacklist.push(targetUser.id);
+            
+            // Save config
+            if (!saveConfig(config)) {
+                throw new Error('Failed to update blacklist');
+            }
+
+            // Get all channels data
+            const tempChannelsData = readTempChannels();
+            const channelsToClose = [];
+            
+            if (tempChannelsData[guildId]) {
+                // First pass: Handle channels owned by the command user
+                for (const [channelId, channelData] of Object.entries(tempChannelsData[guildId])) {
+                    try {
+                        const channel = await message.guild.channels.fetch(channelId);
+                        if (!channel) continue;
+
+                        // If the channel is owned by the command user, block the blacklisted user
+                        if (channelData.owner === userId) {
+                            await channel.permissionOverwrites.edit(targetUser.id, {
+                                ViewChannel: false,
+                                Connect: false,
+                                SendMessages: false
+                            });
+                            
+                            // Kick the blacklisted user if they're in the channel
+                            if (channel.members.has(targetUser.id)) {
+                                await channel.members.get(targetUser.id).voice.disconnect('User has been blacklisted');
+                            }
+                        }
+                        
+                        // If the channel is owned by the blacklisted user, mark it for closing
+                        if (channelData.owner === targetUser.id) {
+                            channelsToClose.push({ channel, id: channelId });
+                        }
+                    } catch (error) {
+                        console.error(`Error processing channel ${channelId}:`, error);
+                    }
+                }
+                
+                // Close channels owned by the blacklisted user
+                for (const { channel, id } of channelsToClose) {
+                    try {
+                        await channel.delete('Owner blacklisted');
+                        delete tempChannelsData[guildId][id];
+                    } catch (error) {
+                        console.error(`Failed to delete channel ${id}:`, error);
+                    }
+                }
+                
+                // Save updated temp channels data
+                saveTempChannels(tempChannelsData);
+            }
+            
+            const embed = new EmbedBuilder()
+                .setColor('#00ff00')
+                .setDescription(`✅ Successfully blacklisted <@${targetUser.id}>. They have been removed from your channels and their owned channels have been closed.`)
+                .setTimestamp();
+            
+            return message.reply({ embeds: [embed] });
+            
+        } catch (error) {
+            console.error('Error in blacklist command:', error);
+            const embed = new EmbedBuilder()
+                .setColor('#ff0000')
+                .setDescription('❌ Failed to update blacklist. Please try again.')
+                .setTimestamp();
+            return message.reply({ embeds: [embed] });
+        }
+    }
+};
